@@ -1,0 +1,97 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  macos-build-and-test:
+    name: macOS (C + SwiftUI + Python Tests)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile macOS FSEvents/kqueue helper
+        run: |
+          ARCH=$(uname -m)
+          clang -O2 -Wall -Wextra -arch "$ARCH" \
+            -framework CoreServices -framework CoreFoundation \
+            core/metrics-events.c -o core/metrics-events
+          chmod 700 core/metrics-events
+
+      - name: Run Python test suite (with native metrics-events)
+        run: |
+          python3 -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Compile macOS SwiftUI Menu Bar App
+        run: |
+          ARCH=$(uname -m)
+          mkdir -p build/macos/CodexMetrics.app/Contents/MacOS build/macos/CodexMetrics.app/Contents/Resources
+          swiftc -O -parse-as-library \
+            -target "${ARCH}-apple-macos14.0" \
+            -import-objc-header apps/macos/MetricsBridge.h \
+            apps/macos/App.swift \
+            apps/macos/Data.swift \
+            apps/macos/Platform.swift \
+            apps/macos/Views.swift \
+            -lsqlite3 \
+            -framework AppKit -framework SwiftUI -framework ServiceManagement -framework UniformTypeIdentifiers \
+            -o build/macos/CodexMetrics.app/Contents/MacOS/CodexMetrics
+          cp apps/macos/Info.plist build/macos/CodexMetrics.app/Contents/Info.plist
+          swift apps/macos/IconMaker.swift build/macos/AppIcon.iconset
+          iconutil -c icns build/macos/AppIcon.iconset -o build/macos/CodexMetrics.app/Contents/Resources/AppIcon.icns
+          codesign --force --sign - --identifier local.codexmetrics.desktop build/macos/CodexMetrics.app
+          codesign --verify --strict build/macos/CodexMetrics.app
+
+      - name: Verify install/uninstall shell scripts syntax
+        run: |
+          bash -n scripts/install-macos.sh
+          bash -n scripts/uninstall-macos.sh
+
+  windows-build-and-test:
+    name: Windows (.NET 8 WPF + Python Tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python cross-platform test suite
+        run: |
+          python -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build and publish Windows WPF Tray App (win-x64)
+        run: |
+          dotnet publish apps/windows/CodexMetrics.Windows.csproj `
+            -c Release -r win-x64 --self-contained false `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o build/windows-dist
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/windows-dist/CodexMetrics.exe,scripts/install-windows.ps1,scripts/uninstall-windows.ps1 -DestinationPath build/CodexMetrics-win-x64.zip -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexMetrics-win-x64
+          path: build/CodexMetrics-win-x64.zip

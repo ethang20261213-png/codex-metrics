@@ -1,0 +1,27 @@
+# 运行态数据与账本（绝不提交个人历史）
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.lock
+quota.state
+backups/
+
+# 编译与打包产物
+build/
+dist/
+*.app/
+*.icns
+*.iconset/
+core/metrics-events
+apps/windows/bin/
+apps/windows/obj/
+
+# Python / 系统杂项
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+.env

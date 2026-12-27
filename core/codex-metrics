@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""Read Codex rollout telemetry into a local SQLite database."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import sqlite3
+import threading
+import stat
+import sys
+import time
+from contextlib import contextmanager, nullcontext
+from datetime import date, datetime
+from pathlib import Path
+
+INSTALL_DIR = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(INSTALL_DIR))
+from platform_compat import (
+    IS_WINDOWS,
+    apply_private_umask,
+    default_codex_home,
+    get_display_zone,
+    open_readonly_nofollow,
+)
+from zstd_rollout import open_zstd
+import enrichment
+import live_quota
+import metrics_daemon
+
+
+ZONE = get_display_zone()
+DEFAULT_HOME = default_codex_home()
+ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+RESPONSE = re.compile(r"resp_[A-Za-z0-9_-]{1,128}")
+MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}")
+MODEL_SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+TOP_LEVEL = re.compile(rb'"type"\s*:\s*"(session_meta|turn_context|token_usage_record|compacted|event_msg)"')
+EVENT = re.compile(rb'"type"\s*:\s*"(task_started|turn_started|task_complete|turn_completed|turn_aborted|token_count)"')
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    source TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL,
+    offset INTEGER NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turns (
+    thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    started REAL, ended REAL, duration_seconds REAL, first_token_ms INTEGER,
+    status TEXT NOT NULL DEFAULT 'active', PRIMARY KEY (thread_id, turn_id)
+);
+CREATE TABLE IF NOT EXISTS requests (
+    request_key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL, ts REAL NOT NULL, day TEXT NOT NULL, model TEXT,
+    input_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL,
+    cache_write_input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+    cost_nanos INTEGER, long_context INTEGER,
+    source_format TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS thread_titles (
+    thread_id TEXT PRIMARY KEY, title TEXT, updated_at REAL NOT NULL, source TEXT NOT NULL,
+    automatic INTEGER NOT NULL DEFAULT 0,
+    is_internal INTEGER GENERATED ALWAYS AS
+        (automatic OR lower(trim(coalesce(title,''))) = 'guardian review'
+         OR lower(trim(coalesce(title,''))) LIKE 'guardian review:%') STORED
+);
+CREATE INDEX IF NOT EXISTS requests_day ON requests(day, ts);
+CREATE INDEX IF NOT EXISTS requests_time ON requests(ts);
+CREATE INDEX IF NOT EXISTS requests_turn ON requests(thread_id, turn_id);
+"""
+COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+          "reasoning_tokens", "output_tokens", "total_tokens")
+LOG_COUNTS = tuple("reasoning_output_tokens" if name == "reasoning_tokens" else name for name in COUNTS)
+SUMS = ", ".join(f"SUM(r.{key}) AS {key}" for key in COUNTS)
+TOTALS = f"""
+    COUNT(*) AS requests, {SUMS}, SUM(r.cost_nanos) / 1000000000.0 AS estimated_usd,
+    COUNT(*) - COUNT(r.cost_nanos) AS unpriced_requests,
+    COALESCE(SUM(r.long_context), 0) AS long_context_requests
+"""
+TURN_COLUMNS = f"""
+    r.thread_id, r.session_id, r.turn_id, GROUP_CONCAT(DISTINCT r.model) AS models,
+    t.status, t.started, t.ended, MIN(r.ts) AS first_usage, MAX(r.ts) AS last_usage,
+    t.first_token_ms,
+    COALESCE(t.duration_seconds, COALESCE(t.ended, MAX(r.ts)) - t.started) AS observed_seconds,
+    {TOTALS}
+"""
+TURN_RATES = """
+    CASE WHEN observed_seconds > 0 THEN output_tokens / observed_seconds END AS output_tok_s,
+    CASE WHEN observed_seconds > 0 THEN total_tokens * 60.0 / observed_seconds END AS total_tok_min,
+    CASE WHEN observed_seconds > 0 THEN total_tokens * 3600.0 / observed_seconds END AS projected_total_tok_hour
+"""
+
+
+def identifier(value):
+    return value.lower() if isinstance(value, str) and ID.fullmatch(value) else None
+
+
+def model_name(value):
+    return value if isinstance(value, str) and MODEL.fullmatch(value) else None
+
+
+def epoch(value):
+    if isinstance(value, str):
+        try:
+            when = datetime.fromisoformat(value)
+            if when.tzinfo:
+                return when.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def nonnegative(value):
+    return type(value) is int and 0 <= value <= 10**13
+
+
+def counts(value):
+    if not isinstance(value, dict) or not all(
+        nonnegative(value.get(key)) for key in ("input_tokens", "output_tokens", "total_tokens")
+    ):
+        return None
+    result = [value.get(key, 0) for key in LOG_COUNTS]
+    return result if all(nonnegative(quantity) for quantity in result) else None
+
+
+def price(model, usage, rates):
+    if model is None:
+        return None, None
+    rate = rates.get(model) or rates.get(MODEL_SNAPSHOT.sub("", model))
+    if rate is None:
+        return None, None
+    inputs, cached, written, _, output, _ = usage
+    if cached + written > inputs or (written and rate.get("write_30m") is None):
+        return None, None
+    long_context = bool(rate.get("long_context") and inputs > rate["long_context"])
+    input_cost = (inputs - cached - written) * rate["input"] + cached * rate["cached"]
+    input_cost += written * rate.get("write_30m", 0)
+    output_cost = output * rate["output"]
+    if long_context:
+        input_cost *= 2
+        output_cost = output_cost * 3 // 2
+    return input_cost + output_cost, int(long_context)
+
+
+def record(db, state, usage, ts, response_id, kind, rates):
+    thread, session, turn = (state.get(k) for k in ("thread", "session", "turn"))
+    if not (thread and session and turn) or not any(usage):
+        return
+    model = state.get("model")
+    if response_id:
+        key = "response:" + hashlib.sha256(response_id.encode()).hexdigest()
+    else:
+        identity = json.dumps((thread, turn, ts, usage), separators=(",", ":"))
+        key = "event:" + hashlib.sha256(identity.encode()).hexdigest()
+    cost, long_context = price(model, usage, rates)
+    db.execute("""
+        INSERT OR IGNORE INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (key, thread, session, turn, ts, datetime.fromtimestamp(ts, ZONE).date().isoformat(),
+              model, *usage, cost, long_context, kind))
+
+
+def parse_line(db, state, line, rates):
+    head = line[:512]
+    kind = TOP_LEVEL.search(head)
+    if kind is None or (kind[1] == b"event_msg" and EVENT.search(head) is None):
+        return
+    try:
+        entry = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(entry, dict):
+        return
+    p = entry.get("payload")
+    ts = epoch(entry.get("timestamp"))
+    if not isinstance(p, dict) or ts is None:
+        return
+    kind = entry.get("type")
+
+    if kind == "compacted":
+        if not state.get("saw_turn"):
+            state["starts_from_snapshot"] = True
+        return
+
+    if kind == "session_meta":
+        thread = identifier(p.get("thread_id")) or identifier(p.get("id"))
+        session = identifier(p.get("session_id"))
+        if thread and not state.get("saw_metadata"):
+            state.update(thread=thread, session=session or thread, saw_metadata=True)
+        return
+
+    if kind == "turn_context":
+        turn = identifier(p.get("turn_id"))
+        if turn and turn != state.get("turn"):
+            state.update(turn=turn, model=None)
+        model = model_name(p.get("model"))
+        if model:
+            state["model"] = model
+        return
+
+    if kind == "token_usage_record":
+        usage = counts(p.get("usage"))
+        if usage is None:
+            return
+        thread = identifier(p.get("thread_id"))
+        session = identifier(p.get("session_id"))
+        turn = identifier(p.get("turn_id"))
+        if thread:
+            state["thread"] = thread
+        if session:
+            state["session"] = session
+        if turn and turn != state.get("turn"):
+            state.update(turn=turn, model=None)
+        model = model_name(p.get("model"))
+        if model:
+            state["model"] = model
+        response_id = p.get("response_id")
+        if not isinstance(response_id, str) or not (RESPONSE.fullmatch(response_id) or identifier(response_id)):
+            response_id = None
+        record(db, state, usage, ts, response_id, "response", rates)
+        cumulative = counts(p.get("thread_token_usage"))
+        if cumulative is not None:
+            state["cumulative"] = cumulative
+        state["pending"] = [usage, ts, cumulative is not None]
+        return
+
+    if kind != "event_msg":
+        return
+    event = p.get("type")
+    if event in ("turn_started", "task_started", "turn_completed", "task_complete", "turn_aborted"):
+        thread = state.get("thread")
+        session = state.get("session")
+        turn = identifier(p.get("turn_id"))
+        if event in ("turn_started", "task_started"):
+            state["saw_turn"] = True
+            if not turn:
+                # Some older rollout events have no turn identifier.
+                digest = hashlib.sha256(f"{thread}:{ts}".encode()).hexdigest()
+                turn = digest[:32]
+            if turn != state.get("turn"):
+                state.update(turn=turn, model=None)
+            if thread and session:
+                db.execute("INSERT OR IGNORE INTO turns(thread_id, turn_id, session_id, started) VALUES (?, ?, ?, ?)",
+                           (thread, turn, session, ts))
+        elif thread and (turn := turn or state.get("turn")) and session:
+            duration = p.get("duration_ms")
+            duration = duration / 1000 if nonnegative(duration) else None
+            first = p.get("time_to_first_token_ms")
+            db.execute("""
+                INSERT INTO turns(thread_id, turn_id, session_id, ended, duration_seconds, first_token_ms, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id,turn_id) DO UPDATE SET ended=excluded.ended,
+                    duration_seconds=excluded.duration_seconds, first_token_ms=excluded.first_token_ms,
+                    status=excluded.status
+                """, (thread, turn, session, ts, duration, first if nonnegative(first) else None,
+                      "aborted" if event == "turn_aborted" else "completed"))
+        return
+
+    if event != "token_count" or not isinstance(p.get("info"), dict):
+        return
+    info = p["info"]
+    current = counts(info.get("total_token_usage"))
+    last = counts(info.get("last_token_usage"))
+    previous = state.get("cumulative")
+    pending = state.pop("pending", None)
+    if current is not None:
+        state["cumulative"] = current
+        if current == previous or (previous is None and state.get("starts_from_snapshot") and not state.get("saw_turn")):
+            return
+    if pending and not pending[2] and last == pending[0] and 0 <= ts - pending[1] <= 2:
+        return
+    delta = [new - old for new, old in zip(current, previous)] if current and previous else None
+    usage = delta if delta and min(delta) >= 0 else last
+    if usage is None and previous is None:
+        usage = current
+    if usage is not None:
+        if not state.get("turn"):
+            state["turn"] = "unattributed"
+        record(db, state, usage, ts, None, "legacy", rates)
+
+
+# The index and fallback text are the only sources of task names. Keep the
+# rollout content out of the database, except for the requested short title.
+CREDENTIAL = re.compile(
+    r"(?i)\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]+"
+    r"|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|AKIA[A-Z0-9]{16}|Bearer\s+\S+"
+    r"|(?:api[_ -]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*\S+)"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+USER_ROLE = re.compile(rb'"role"\s*:\s*"user"')
+META_TYPE = re.compile(rb'"type"\s*:\s*"(session_meta|event_msg|response_item)"')
+META_VERSION = 2
+
+
+def cleaned_title(value, *, fallback=False):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or CREDENTIAL.search(value[:512] if fallback else value):
+        return None
+    if fallback and (value.startswith(("<", "# AGENTS.md", "AGENTS.md instructions",
+                                       "# Global AGENTS.md", "[System Message]"))
+                     or value.startswith("You are a newly spawned child agent.")):
+        return None
+    title = " ".join(value.split()) if not fallback else " ".join(value[:512].split())[:20]
+    return title or None
+
+
+def sync_index(db, home):
+    # The index is small and can be atomically rewritten as well as appended.
+    # Scan it once per actual change, committing its watermark with its rows.
+    try:
+        fd = open_readonly_nofollow(home / "session_index.jsonl")
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as file:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        key = "thread-title-index:" + file_key(st, False)
+        last = db.execute("SELECT size, modified FROM files WHERE source=?", (key,)).fetchone()
+        if last and tuple(last) == (st.st_size, st.st_mtime_ns):
+            return False
+        offset = 0
+        with db:
+            while offset < st.st_size:
+                line = file.readline(st.st_size - offset)
+                if not line or not line.endswith(b"\n"):
+                    break
+                offset += len(line)
+                try:
+                    item = json.loads(line)
+                except (UnicodeError, ValueError):
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                thread = identifier(item.get("id"))
+                title = cleaned_title(item.get("thread_name"))
+                updated = epoch(item.get("updated_at"))
+                if not thread or not title or updated is None:
+                    continue
+                db.execute("""
+                    INSERT INTO thread_titles(thread_id,title,updated_at,source)
+                    VALUES(?,?,?,'index')
+                    ON CONFLICT(thread_id) DO UPDATE SET
+                        title=excluded.title, updated_at=excluded.updated_at, source='index'
+                    WHERE thread_titles.source <> 'index' OR excluded.updated_at >= thread_titles.updated_at
+                    """, (thread, title, updated))
+            db.execute("INSERT OR REPLACE INTO files VALUES(?, ?, ?, ?, ?)",
+                       (key, st.st_size, st.st_mtime_ns, offset, '{"kind":"thread-title-index"}'))
+        return True
+
+
+def quota_snapshot(db, value, ts):
+    live_quota.record_rollout_buckets(db, value, ts)
+
+
+def panel_line(db, panel, line):
+    head = line[:512]
+    match = META_TYPE.search(head)
+    if not match:
+        return
+    kind = match[1]
+    if kind == b"response_item" and (panel.get("title_done") or USER_ROLE.search(head) is None):
+        return
+    if kind == b"event_msg" and b'"token_count"' not in head and (
+            panel.get("title_done") or b'"user_message"' not in head):
+        return
+    if kind == b"session_meta" and panel.get("own_meta"):
+        return
+    try:
+        item = json.loads(line)
+    except (UnicodeError, ValueError):
+        return
+    if not isinstance(item, dict):
+        return
+    payload = item.get("payload")
+    ts = epoch(item.get("timestamp"))
+    if not isinstance(payload, dict) or ts is None:
+        return
+    kind = item.get("type")
+    event = payload.get("type")
+    thread = panel.get("thread")
+    if kind == "session_meta":
+        owner = identifier(payload.get("thread_id")) or identifier(payload.get("id"))
+        if not owner or (thread and thread != owner):
+            return
+        panel.update(thread=owner, own_meta=True)
+        meta_session = identifier(payload.get("session_id"))
+        if meta_session:
+            panel["session"] = meta_session
+        source = payload.get("source")
+        internal = (isinstance(source, dict) and "subagent" in source) or (
+            payload.get("thread_source") in ("subagent", "auto_review", "guardian_review"))
+        db.execute("""
+            INSERT INTO thread_titles(thread_id,updated_at,source,automatic) VALUES(?,?,'metadata',?)
+            ON CONFLICT(thread_id) DO UPDATE SET automatic=1
+            WHERE excluded.automatic=1 AND thread_titles.automatic=0
+            """, (owner, ts, int(internal)))
+        row = db.execute("SELECT title,is_internal FROM thread_titles WHERE thread_id=?", (owner,)).fetchone()
+        panel["title_done"] = bool(row and (row[0] or row[1]))
+        return
+    if kind == "event_msg" and event == "token_count":
+        quota_snapshot(db, payload.get("rate_limits"), ts)
+        return
+    if not thread or panel.get("title_done"):
+        return
+    text = None
+    if kind == "event_msg" and event == "user_message":
+        text = cleaned_title(payload.get("message"), fallback=True)
+    elif kind == "response_item" and event == "message" and payload.get("role") == "user":
+        content = payload.get("content", [])
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("input_text", "text"):
+                    text = cleaned_title(part.get("text"), fallback=True)
+                    if text:
+                        break
+    if text:
+        db.execute("""
+            INSERT INTO thread_titles(thread_id,title,updated_at,source) VALUES(?,?,?,'first_user')
+            ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at,
+                source='first_user' WHERE thread_titles.source='metadata' OR
+                (thread_titles.source='first_user' AND excluded.updated_at < thread_titles.updated_at)
+            """, (thread, text, ts))
+        panel["title_done"] = True
+
+
+def rollout_paths(home):
+    for name in ("sessions", "archived_sessions"):
+        root = home / name
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for directory, _, filenames in os.walk(root, followlinks=False):
+            for filename in filenames:
+                if filename.startswith("rollout-") and filename.endswith((".jsonl", ".jsonl.zst")):
+                    yield Path(directory) / filename
+
+
+def file_key(st, compressed):
+    birth_time = getattr(st, "st_birthtime", 0)
+    return f"{st.st_dev}:{st.st_ino}:{birth_time}:{int(compressed)}"
+
+
+def collect_file(db, path, rates):
+    fd = open_readonly_nofollow(path)
+    with os.fdopen(fd, "rb") as raw:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        compressed = path.suffix == ".zst"
+        key = file_key(st, compressed)
+        before = db.execute("SELECT * FROM files WHERE source=?", (key,)).fetchone()
+        same = before and before["size"] == st.st_size and before["modified"] == st.st_mtime_ns
+        old_state = json.loads(before["state"]) if before else {}
+        panel_ready = old_state.get("panel", {}).get("version") == META_VERSION
+        if same and panel_ready:
+            return False
+        ids = ID.findall(path.name)
+        thread = ids[-1].lower() if ids else None
+        resume = bool(same or (before and not compressed and st.st_size > before["size"]))
+        ledger_offset = before["offset"] if resume else 0
+        state = old_state if resume else ({"thread": thread, "session": thread} if thread else {})
+        # Old files keep their accounting cursor. Only the new metadata fields
+        # are replayed up to it; fresh usage after the cursor is processed normally.
+        panel = state.get("panel", {}) if resume and panel_ready else {"version": META_VERSION, "thread": thread}
+        if state.get("session") and not panel.get("session"):
+            panel["session"] = state["session"]
+        offset = ledger_offset if resume and panel_ready and not compressed else 0
+        if offset:
+            raw.seek(offset)
+        stream_context = open_zstd(fd) if compressed else nullcontext(raw)
+        with db, stream_context as stream:
+            while compressed or offset < st.st_size:
+                line = stream.readline() if compressed else stream.readline(st.st_size - offset)
+                if not line:
+                    break
+                if not line.endswith(b"\n") and not compressed:
+                    break
+                offset += len(line)
+                try:
+                    panel_line(db, panel, line)
+                except RecursionError:
+                    # 过深的 JSON 无法解码，跳过此行并保留该文件其他记录。
+                    continue
+                if offset > ledger_offset:
+                    parse_line(db, state, line, rates)
+                enrichment.evidence(db, panel, line, rates, counts, price, identifier, model_name)
+            state["panel"] = panel
+            db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)",
+                       (key, st.st_size, st.st_mtime_ns, offset, json.dumps(state, separators=(",", ":"))))
+        return True
+
+
+@contextmanager
+def database(folder):
+    if folder.is_symlink():
+        raise SystemExit("统计目录不能是符号链接。")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = folder / "metrics.sqlite3"
+    lock_path = folder / "collector.lock"
+    if target.is_symlink() or lock_path.is_symlink():
+        raise SystemExit("统计数据库或锁文件不能是符号链接。")
+    db = sqlite3.connect(target, timeout=live_quota.DB_TIMEOUT)
+    db.row_factory = sqlite3.Row
+    try:
+        with live_quota.collector_lock(folder):
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            enrichment.setup(db)
+            live_quota.setup(db)
+        yield db
+    finally:
+        db.close()
+
+
+def collect(db, home, folder, rates, paths=None):
+    with live_quota.collector_lock(folder):
+        scanned = failures = 0
+        try:
+            if paths is None or home / "session_index.jsonl" in paths:
+                scanned += sync_index(db, home)
+        except (OSError, ValueError, OverflowError):
+            failures += 1
+        for path in (rollout_paths(home) if paths is None else sorted(paths - {home / "session_index.jsonl"})):
+            try:
+                if not path.is_symlink():
+                    scanned += collect_file(db, path, rates)
+            except (OSError, ValueError, OverflowError) as exc:
+                # A moved rollout can reappear under archived_sessions on the next scan.
+                if isinstance(exc, FileNotFoundError):
+                    continue
+                failures += 1
+        return scanned, failures
+
+
+def query(db, level, day=None, limit=None):
+    where = "WHERE r.day = ?" if day else ""
+    params = [day] if day else []
+    order_limit = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        params.append(limit)
+    if level == "requests":
+        sql = f"""
+            SELECT r.*, cost_nanos / 1000000000.0 AS estimated_usd
+            FROM requests r {where} ORDER BY ts DESC, request_key {order_limit}
+        """
+    elif level == "turns":
+        having = "HAVING MAX(r.day) = ?" if day else ""
+        sql = f"""
+            WITH per_turn AS (
+                SELECT {TURN_COLUMNS} FROM requests r
+                LEFT JOIN turns t USING (thread_id, turn_id)
+                GROUP BY r.thread_id, r.turn_id {having}
+            )
+            SELECT *, {TURN_RATES} FROM per_turn ORDER BY last_usage DESC {order_limit}
+        """
+    else:
+        group = "r.session_id" if level == "sessions" else "r.day"
+        key = "session_id" if level == "sessions" else "day"
+        sql = f"""
+            SELECT {group} AS {key}, COUNT(DISTINCT r.thread_id) AS threads,
+            MIN(r.ts) AS first_usage, MAX(r.ts) AS last_usage, {TOTALS}
+            FROM requests r {where} GROUP BY {group} ORDER BY last_usage DESC {order_limit}
+        """
+    return db.execute(sql, params)
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, ZONE).isoformat(timespec="milliseconds") if ts is not None else "—"
+
+
+def number(value, digits=0):
+    return f"{value:,.{digits}f}" if value is not None else "—"
+
+
+def show_row(row, key):
+    keys = row.keys()
+    label = row[key]
+    if key.endswith("_id"):
+        label = label[:8]
+    model = f"  {row['models'] or '未知模型'}" if "models" in keys else ""
+    print(f"{label}  {iso(row['last_usage'])}{model}  {row['requests']:,} 请求")
+    print(f"  输入 {row['input_tokens']:,} · 缓存 {row['cached_input_tokens']:,}"
+          f" · 推理 {row['reasoning_tokens']:,} · 输出 {row['output_tokens']:,} · 总计 {row['total_tokens']:,}")
+    estimate = row["estimated_usd"]
+    extra = f" · 未估价 {row['unpriced_requests']:,} 请求" if row["unpriced_requests"] else ""
+    print(f"  标准 API 等效估算 {('$' + number(estimate, 6)) if estimate is not None else '—'}"
+          f" · 长上下文 {row['long_context_requests']:,} 请求{extra}")
+    if "observed_seconds" in keys:
+        statuses = {"active": "进行中", "completed": "已完成", "aborted": "已中止"}
+        print(f"  {statuses.get(row['status'], '未知状态')} · {number(row['observed_seconds'], 3)} s"
+              f" · 有效输出 {number(row['output_tok_s'], 2)} tok/s · 首字 {number(row['first_token_ms'])} ms"
+              f" · 燃烧 {number(row['total_tok_min'])} tok/min"
+              f" · 折算 {number(row['projected_total_tok_hour'])} tok/h")
+
+
+def show(db, level, day=None, limit=None):
+    key = {"turns": "turn_id", "days": "day", "sessions": "session_id"}[level]
+    found = False
+    for row in query(db, level, day, limit):
+        found = True
+        show_row(row, key)
+    if not found:
+        print("此范围暂无用量记录。")
+
+
+def live(db, today):
+    now = time.time()
+    rate = db.execute("""
+        SELECT COALESCE(SUM(total_tokens), 0), COALESCE(SUM(output_tokens), 0)
+        FROM requests WHERE ts > ? AND ts <= ?
+        """, (now - 10, now)).fetchone()
+    print(f"Codex Token 监控 · {iso(now)}")
+    print(f"近 10 秒已入账  {rate[1]/10:,.2f} output tok/s · {rate[0]/10:,.2f} total tok/s"
+          "")
+    print("\n最近有用量的单轮")
+    show(db, "turns", limit=3)
+    print("\n今日汇总")
+    show(db, "days", today)
+
+
+def write_csv(db, level, day, target):
+    result = query(db, level, day)
+    header = [key[0] for key in result.description]
+    times = {"ts", "started", "ended", "first_usage", "last_usage"}
+    writer = csv.writer(target)
+    writer.writerow([f"{name}_local" if name in times else name for name in header])
+    for row in result:
+        writer.writerow([iso(row[key]) if key in times and row[key] is not None else row[key] for key in header])
+
+
+def day_arg(value):
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("日期格式为 YYYY-MM-DD") from exc
+
+
+def print_quota(db, result):
+    # 将状态和所有窗口固定到同一个读快照，避免混入刚提交的下一轮数据。
+    with db:
+        db.execute("BEGIN")
+        state = db.execute("SELECT * FROM quota_sync_state WHERE singleton=1").fetchone()
+        rows = db.execute("SELECT * FROM rate_limits_buckets ORDER BY limit_id,slot").fetchall()
+    now = time.time()
+    if state:
+        print(f"同步结果 {result.status} · 来源 {state['last_source'] or '—'} · 上次成功 {iso(state['last_success_at'])}")
+        if state["ordinary_usage_allowed"] == 0:
+            print("  普通使用受限")
+        elif state["ordinary_usage_allowed"] is None:
+            print("  普通使用权限未知")
+    visible = False
+    for r in rows:
+        reasons = []
+        if r["rate_limit_reached_type"]:
+            reasons.append(live_quota._REASONS.get(r["rate_limit_reached_type"], "使用受限"))
+        if r["spend_control_reached"] or r["individual_limit_reached"]:
+            reasons.append("消费额度受限")
+        if reasons:
+            print(f"  [{r['limit_id']}] " + " · ".join(reasons))
+        if r["slot"] == "meta" or (r["resets_at"] is not None and r["resets_at"] <= now):
+            continue
+        visible = True
+        label = live_quota.format_window_label(r["window_minutes"])
+        fresh = (result.ok and state and not state["last_error"] and r["source"] == "live"
+                 and r["observed_at"] <= now and r["confirmed_at"] is not None
+                 and 0 <= now - r["confirmed_at"] <= live_quota.LIVE_FRESH_WINDOW)
+        print(f"  [{r['limit_id']}/{r['slot']}] {label} · 剩余 {r['remaining_percent']}% "
+              f"(已用 {r['used_percent']}%) · 来源 {r['source']} · {'实时' if fresh else '快照'} "
+              f"· 观测 {iso(r['observed_at'])} · 确认 {iso(r['confirmed_at'])} · 重置 {iso(r['resets_at'])}")
+    if not visible:
+        print("  暂无可用额度数据")
+
+
+def main():
+    # Windows 英文系统下重定向管道默认编码可能为 cp1252，启动时统一切换为 UTF-8 防中文输出报错。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    apply_private_umask()
+    parser = argparse.ArgumentParser(description="离线 Codex Token 用量、速率和成本统计")
+    parser.add_argument("--codex-home", type=Path, default=DEFAULT_HOME, help=argparse.SUPPRESS)
+    parser.add_argument("--metrics-dir", type=Path, help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="command", required=True)
+    collect_cmd = sub.add_parser("collect", help="增量读取本地日志并写入 SQLite")
+    collect_cmd.add_argument("--with-quota", action="store_true", help="同步完成后同时强制刷新实时额度")
+    quota_cmd = sub.add_parser("quota", help="通过官方 app-server 实时刷新并查看账号额度")
+    quota_cmd.add_argument("--force", action="store_true", help="忽略最小刷新间隔强制拉取")
+    quota_cmd.add_argument("--min-age", type=float, default=0.0, help="距上次成功不足指定秒数时跳过拉取")
+    quota_cmd.add_argument("--print", dest="print_result", action="store_true", help="输出当前额度快照")
+    sub.add_parser("daemon", help="监听本地日志变化")
+    sub.add_parser("watch", help="每 2 秒刷新命令行看板")
+    sub.add_parser("today", help="按本地时区汇总今日用量")
+    sub.add_parser("days", help="按本地时区列出每日用量")
+    for level in ("turns", "sessions"):
+        command = sub.add_parser(level, help="查看逐轮用量与有效速率" if level == "turns" else "查看会话用量")
+        command.add_argument("--limit", type=int, default=5)
+    export = sub.add_parser("export", help="导出明细 CSV 到标准输出")
+    export.add_argument("--level", choices=("requests", "turns", "sessions", "days"), default="turns")
+    export.add_argument("--day", type=day_arg)
+    args = parser.parse_args()
+    if getattr(args, "limit", 1) < 1:
+        parser.error("--limit 必须为正整数")
+    home = args.codex_home
+    folder = args.metrics_dir or home / "token-metrics"
+    stop = threading.Event()
+    install_handler = (
+        hasattr(signal, "SIGTERM")
+        and (args.command == "quota" or getattr(args, "with_quota", False))
+        and (threading.current_thread() is threading.main_thread())
+    )
+    previous = None
+    if install_handler:
+        previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        return run_command(args, home, folder, stop)
+    except (sqlite3.Error, OSError, live_quota.QuotaError) as exc:
+        print("读取或同步失败：" + live_quota.safe_error(exc), file=sys.stderr)
+        return 1
+    finally:
+        if install_handler and previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def run_command(args, home, folder, stop):
+    marker = (live_quota.refresh_marker(folder) if args.command == "quota"
+              or getattr(args, "with_quota", False) else None)
+    with (INSTALL_DIR / "rates.json").open("rb") as handle:
+        rates = json.load(handle)["models"]
+    with database(folder) as db:
+        if args.command == "quota":
+            result = live_quota.sync_once(folder, force=args.force, min_age=max(0.0, args.min_age), stop_event=stop, marker=marker)
+            if result.changed:
+                metrics_daemon.changed()
+            if args.print_result:
+                print_quota(db, result)
+            if not result.ok:
+                print(f"实时额度刷新失败：{result.error}", file=sys.stderr)
+            return int(not result.ok)
+        if args.command == "daemon":
+            return metrics_daemon.serve(db, home, folder, rates, collect, live_quota)
+        initial = True
+        while True:
+            refresh = initial or args.command != "watch" or not metrics_daemon.running(folder)
+            result = collect(db, home, folder, rates) if refresh else None
+            initial = False
+            if result and result[0]:
+                metrics_daemon.changed()
+            today = datetime.now(ZONE).date().isoformat()
+            if args.command == "collect":
+                if result is None:
+                    return 0
+                changed, failed = result
+                quota_ok = True
+                if args.with_quota:
+                    quota = live_quota.sync_once(folder, force=True, stop_event=stop, marker=marker)
+                    quota_ok = quota.ok
+                    if quota.changed:
+                        metrics_daemon.changed()
+                    if not quota_ok:
+                        print(f"{iso(time.time())}  实时额度刷新失败：{quota.error}", file=sys.stderr)
+                if changed or failed:
+                    print(f"{iso(time.time())}  更新日志 {changed}，读取失败 {failed}")
+                return int(failed > 0 or not quota_ok)
+            if result and result[1]:
+                print(f"本次扫描有 {result[1]} 个日志读取失败，将在下一次扫描重试。", file=sys.stderr)
+            if args.command == "watch":
+                if sys.stdout.isatty():
+                    sys.stdout.write("\033[H\033[J")
+                live(db, today)
+                sys.stdout.flush()
+                time.sleep(2)
+            elif args.command == "export":
+                write_csv(db, args.level, args.day, sys.stdout)
+                return 0
+            else:
+                show(db, "days" if args.command == "today" else args.command,
+                     today if args.command == "today" else None, getattr(args, "limit", None))
+                return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except BrokenPipeError:
+        if not IS_WINDOWS:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

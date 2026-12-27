@@ -1,0 +1,79 @@
+{
+  "checked_on": "2026-12-14",
+  "source": "https://developers.openai.com/api/docs/pricing",
+  "units": "USD nanodollars per token, OpenAI Standard, cache write assumes 30 minute TTL",
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 8000,
+      "cached": 400,
+      "write_30m": 10000,
+      "output": 40000,
+      "long_context": 272000,
+      "fast_multiplier": 2,
+      "write_12h": 20000
+    },
+    "gpt-6.2-astra": {
+      "input": 8000,
+      "cached": 400,
+      "write_30m": 10000,
+      "output": 40000,
+      "long_context": 272000,
+      "fast_multiplier": 2,
+      "write_12h": 20000
+    },
+    "gpt-6.2-sol": {
+      "input": 2000,
+      "cached": 100,
+      "write_30m": 2500,
+      "output": 10000,
+      "long_context": 272000,
+      "fast_multiplier": 2,
+      "write_12h": 5000
+    },
+    "gpt-6.1-sol": {
+      "input": 2000,
+      "cached": 100,
+      "write_30m": 2500,
+      "output": 10000,
+      "long_context": 272000,
+      "fast_multiplier": 2,
+      "write_12h": 5000
+    },
+    "gpt-6.1-terra": {
+      "input": 1000,
+      "cached": 50,
+      "write_30m": 1250,
+      "output": 5000,
+      "long_context": 272000,
+      "write_12h": 2500
+    },
+    "gpt-6-astra": {
+      "input": 10000,
+      "cached": 1000,
+      "write_30m": 12500,
+      "output": 50000,
+      "long_context": 272000,
+      "fast_multiplier": 2,
+      "write_12h": 25000
+    },
+    "gpt-6-sol": {
+      "input": 2000,
+      "cached": 200,
+      "write_30m": 2500,
+      "output": 10000,
+      "long_context": 272000,
+      "write_12h": 5000
+    },
+    "gpt-6-luna": {
+      "input": 100,
+      "cached": 10,
+      "write_30m": 125,
+      "output": 500,
+      "long_context": 272000,
+      "write_12h": 250
+    }
+  },
+  "quote_version": "2026-12-06",
+  "service_tier_note": "priority / fast: requested Fast mode; quoted only for listed models. Unknown routing remains unpriced. Standard estimates retain the 30m cache-write assumption.",
+  "long_context_rule": "For inputs above the model threshold, 2x input/cache and 1.5x output on the whole request. Fast multiplier applies to the applicable context rate."
+}
